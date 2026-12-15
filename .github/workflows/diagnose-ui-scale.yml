@@ -1,0 +1,76 @@
+name: Diagnose PhotoCraft UI scale
+on:
+  push:
+    branches: [diagnose/ci-ui-scale-b95aa92]
+    paths: [.github/workflows/diagnose-ui-scale.yml]
+permissions:
+  contents: read
+jobs:
+  ui-scale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/gate-setup@90e9b78ba5b05268e50f170dd73b4a8c5e6da555
+        with:
+          cache-job: diagnostic-ui-scale
+          rust-cache: 'false'
+          dev-debug: '0'
+          dev-strip: 'true'
+          craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
+          packages: >-
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+            libgl1-mesa-dev libgtk-3-dev mesa-vulkan-drivers libvulkan1
+          env: |
+            PHOTOCRAFT_NO_PRINT=1
+            LPDEST=photocraft-no-such-printer
+      - name: Capture the fixture's rendered pixels and geometry
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui-scale-diagnostics"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("crates/ui-egui/tests/it/gpu_tests/ui_scale_canvas.rs")
+          old = path.read_text()
+          target = "    let px = rendered.into_raw();"
+          assert old.count(target) == 1
+          diagnostic = '''
+              if let Some(dir) = std::env::var_os("PHOTOCRAFT_DIAG_DIR") {
+                  let frame = CAPTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                  let variant = if h.state().perf.gpu { "gpu" } else { "cpu" };
+                  let path = std::path::PathBuf::from(dir).join(format!("{variant}-{frame}.png"));
+                  rendered.save(&path).expect("save diagnostic image");
+                  eprintln!("frame={frame} variant={variant} render={w}x{height} pixels_per_point={ppp} canvas={:?}", h.state().last_canvas_rect);
+              }
+          '''
+          path.write_text(old.replace(target, diagnostic.replace('let frame =', 'static CAPTURE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n        let frame =') + target))
+          PY
+      - name: Run both UI scale cases with Vulkan software rendering
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 -p "$RUNNER_TEMP/xdg"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          export PHOTOCRAFT_DIAG_DIR="$RUNNER_TEMP/ui-scale-diagnostics"
+          export WGPU_BACKEND=vulkan
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if (( ${#icds[@]} == 0 )); then echo 'Mesa lavapipe ICD missing' >&2; exit 1; fi
+          export VK_ICD_FILENAMES
+          VK_ICD_FILENAMES=$(IFS=:; echo "${icds[*]}")
+          rc=0
+          cargo test --locked -p photocraft-ui-egui --test it gpu_tests::ui_scale_canvas:: -- --nocapture --test-threads=1 2>&1 | tee "$PHOTOCRAFT_DIAG_DIR/test.log" || rc=$?
+          if ! grep -Eq '^running 2 tests$' "$PHOTOCRAFT_DIAG_DIR/test.log" || grep -q 'skipping: no GPU adapter' "$PHOTOCRAFT_DIAG_DIR/test.log"; then
+            echo 'Diagnostic did not exercise both rendering tests' >&2
+            exit 1
+          fi
+          exit "$rc"
+      - name: Upload diagnostic frames
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ui-scale-diagnostics
+          path: ${{ runner.temp }}/ui-scale-diagnostics
+          retention-days: 7
