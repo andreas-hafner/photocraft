@@ -1,0 +1,76 @@
+name: Compare PhotoCraft CI archive
+on:
+  push:
+    branches: [diagnose/ci-ui-scale-b95aa92]
+    paths: [.github/workflows/diagnose-ci-archive.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b95aa9292b7f8b96d16413284569db0bd59ff48f
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/gate-setup@90e9b78ba5b05268e50f170dd73b4a8c5e6da555
+        with:
+          cache-job: diagnostic-ci-archive
+          rust-cache: 'false'
+          free-disk-space: 'false'
+          craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
+          tools: cargo-nextest@0.9.150
+          packages: >-
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+            libgl1-mesa-dev libgtk-3-dev mesa-vulkan-drivers libvulkan1
+          env: |
+            PHOTOCRAFT_FULL_SWEEP=0
+            PHOTOCRAFT_NO_PRINT=1
+            LPDEST=photocraft-no-such-printer
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: gate-archive-ubuntu-24.04-1
+          path: ${{ runner.temp }}/gate-archive
+          github-token: ${{ github.token }}
+          run-id: 49454624072
+      - name: Compare the two tests and the normal graphics shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nextest-archive"
+          cargo nextest --version
+          cargo nextest run --archive-file "$RUNNER_TEMP/gate-archive/nextest-archive.tar.zst" \
+            --workspace-remap . --extract-to "$archive" --extract-overwrite -E 'none()' --no-tests=pass
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if (( ${#icds[@]} == 0 )); then echo 'Mesa lavapipe ICD missing' >&2; exit 1; fi
+          export WGPU_BACKEND=vulkan VK_ICD_FILENAMES
+          VK_ICD_FILENAMES=$(IFS=:; echo "${icds[*]}")
+          cmd=(cargo nextest run --profile ci
+            --binaries-metadata "$archive/target/nextest/binaries-metadata.json"
+            --cargo-metadata "$archive/target/nextest/cargo-metadata.json"
+            --target-dir-remap "$archive/target" --workspace-remap "$PWD"
+            --no-tests fail --no-fail-fast --success-output immediate)
+          solo=0
+          group=0
+          echo '::group::Only the two scale tests'
+          "${cmd[@]}" -E 'test(/^gpu_tests::ui_scale_canvas::ui_scale_keeps_the_document_pixel_size_on_the_(cpu|gpu)_canvas$/)' \
+            2>&1 | tee "$RUNNER_TEMP/solo.log" || solo=$?
+          echo '::endgroup::'
+          echo '::group::Normal graphics shard filter'
+          "${cmd[@]}" -E 'package(photocraft-gpu) | test(/(^|::|_)gpu_tests::/)' \
+            2>&1 | tee "$RUNNER_TEMP/group.log" || group=$?
+          echo '::endgroup::'
+          {
+            echo '## Original archive: isolated vs graphics shard'
+            echo "Isolated exit: $solo; shard exit: $group"
+            for mode in solo group; do
+              echo "### $mode"
+              echo '~~~'
+              grep -E 'Summary|^[[:space:]]*(PASS|FAIL).*ui_scale_keeps|document is .*physical px|skipping: no GPU adapter' "$RUNNER_TEMP/$mode.log" || true
+              echo '~~~'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          (( solo == 0 && group == 0 ))
